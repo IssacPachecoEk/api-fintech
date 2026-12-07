@@ -1,0 +1,174 @@
+name: fintech-transactions
+
+x-database-url: &database-url postgresql+psycopg://${POSTGRES_USER:-transactions}:${POSTGRES_PASSWORD:-transactions}@postgres:5432/${POSTGRES_DB:-transactions}
+
+x-api-environment: &api-environment
+  DATABASE_URL: *database-url
+  REDIS_URL: redis://redis:6379/0
+  PROVIDER_BASE_URL: http://provider-mock:3001
+  PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-3}
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-7200}
+  MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-16384}
+  SECRET_TOKEN: ${SECRET_TOKEN:?Define SECRET_TOKEN in .env}
+
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-transactions}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-transactions}
+      POSTGRES_DB: ${POSTGRES_DB:-transactions}
+    expose:
+      - "5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:8.12.0-alpine
+    command:
+      [
+        "redis-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "volatile-lru",
+      ]
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  provider-mock:
+    build:
+      context: ./provider-mock
+    image: fintech-transactions-provider-mock:local
+    environment:
+      PORT: 3001
+      TIMEOUT_DELAY_MS: 5000
+    expose:
+      - "3001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://localhost:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: .
+      target: runtime
+    image: fintech-transactions-api:local
+    environment:
+      DATABASE_URL: *database-url
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      target: runtime
+    image: fintech-transactions-api:local
+    environment: *api-environment
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--workers",
+        "2",
+        "--no-server-header",
+        "--timeout-keep-alive",
+        "5",
+        "--limit-concurrency",
+        "200",
+      ]
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      provider-mock:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,urllib.request; request=urllib.request.Request('http://localhost:8000/health',headers={'Authorization':'Bearer '+os.environ['SECRET_TOKEN']}); urllib.request.urlopen(request,timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    image: fintech-transactions-test:local
+    command: ["pytest"]
+
+  security-check:
+    profiles: ["security"]
+    build:
+      context: .
+      target: test
+    image: fintech-transactions-test:local
+    command:
+      [
+        "sh",
+        "-c",
+        "bandit -q -r app -c pyproject.toml && pip-audit",
+      ]
+
+  pentest:
+    profiles: ["pentest"]
+    build:
+      context: .
+      target: test
+    image: fintech-transactions-test:local
+    environment:
+      TARGET_URL: http://api:8000
+      SECRET_TOKEN: ${SECRET_TOKEN:?Define SECRET_TOKEN in .env}
+    command: ["python", "security/live_pentest.py"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
