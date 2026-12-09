@@ -1,0 +1,14 @@
+# Non-sensitive example values only. Pass secrets through TF_VAR_* environment variables.
+aws_region      = "us-east-1"
+eks_cluster_name = "fintech-production"
+environment      = "production"
+api_image        = "123456789012.dkr.ecr.us-east-1.amazonaws.com/fintech-transacciones@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+ingress_host     = "transactions.example.com"
+tls_secret_name  = "transactions-api-tls"
+
+# Optional overrides
+namespace          = "fintech-transactions"
+ingress_class_name = "nginx"
+ingress_namespace  = "ingress-nginx"
+replicas            = 2
+worker_count        = 2

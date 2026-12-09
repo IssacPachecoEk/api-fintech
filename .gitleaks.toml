@@ -1,0 +1,10 @@
+title = "Fintech transactions Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow the documented non-secret Bearer placeholder only in README files"
+regexTarget = "match"
+paths = ['''(^|/)README\.md$''']
+regexes = ['''Authorization:\s*Bearer\s+YOUR_SECRET_TOKEN''']

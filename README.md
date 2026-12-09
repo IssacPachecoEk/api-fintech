@@ -228,6 +228,14 @@ docker compose down
 
 La suite prueba bypasses de autenticación, cabeceras duplicadas, SQL injection, XSS reflejado, métodos inesperados, host injection, límites de request, exposición de secretos y cabeceras defensivas. Ninguna prueba automatizada garantiza ausencia total de vulnerabilidades; `security/README.md` describe alcance y controles adicionales para producción.
 
+El workflow `.github/workflows/nightly-security.yml` se ejecuta diariamente a las `23:00 UTC` y también mediante `workflow_dispatch`:
+
+- **Trivy 0.77.0:** vulnerabilidades `HIGH/CRITICAL`, configuraciones IaC y secretos.
+- **Semgrep 1.188.0:** reglas para Python, OWASP Top Ten, Docker, Terraform y Kubernetes.
+- **Gitleaks 8.30.1:** historial Git completo y detección de secretos con binario verificado por SHA-256.
+
+GitHub interpreta todos los cron en UTC. Para ejecutar a las 23:00 de una zona horaria local se debe convertir el valor del cron.
+
 ## Pruebas y calidad
 
 Ejecutar las pruebas Python dentro de una imagen Python 3.15:
@@ -260,6 +268,14 @@ ruff check .
 ```
 
 En PowerShell, la activación es `.\.venv\Scripts\Activate.ps1`.
+
+## CI/CD y despliegue Kubernetes
+
+El workflow `.github/workflows/ci-terraform.yml` contiene los stages `Unit Tests`, `Checkov Scan`, `Terraform Validate`, `Terraform Plan` y `Terraform Apply`. Todos los actions están fijados por SHA; un push a `main` solo genera plan y el apply requiere `workflow_dispatch`. Para que GitHub imponga aprobación y limite los despliegues a `main`, el environment `production` debe configurarse con `Required reviewers` y una `Deployment branch rule`; declarar el environment en YAML por sí solo no activa esas protecciones.
+
+La carpeta [`infra-cloud`](infra-cloud/README.md) contiene Terraform y manifiestos Kubernetes para desplegar sobre un clúster Amazon EKS existente. Incluye Namespace, Deployment, Service, Ingress TLS, NetworkPolicy, PodDisruptionBudget y ServiceAccount. La imagen debe publicarse en Amazon ECR por digest; PostgreSQL y Redis se asumen Amazon RDS y ElastiCache administrados. GitHub usa OIDC para asumir un rol temporal y Terraform guarda estado cifrado con KMS en S3.
+
+Checkov analiza Terraform, Kubernetes, Dockerfiles, GitHub Actions y secretos. La configuración actual pasa `387` controles sin findings ni skips.
 
 ## Arquitectura y decisiones
 

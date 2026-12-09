@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: transactions-api-ingress
+  namespace: ${namespace}
+  labels:
+    app.kubernetes.io/name: transactions-api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: transactions-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ${ingress_namespace}
+      ports:
+        - port: 8000
+          protocol: TCP

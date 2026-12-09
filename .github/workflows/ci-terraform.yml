@@ -1,0 +1,231 @@
+name: CI and Terraform Deployment
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-production
+  cancel-in-progress: false
+
+env:
+  TERRAFORM_VERSION: 1.17.3
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install PostgreSQL client library
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libpq5
+
+      - name: Install Python dependencies
+        run: python -m pip install ".[dev]"
+
+      - name: Run Python tests
+        run: pytest
+
+      - name: Run Python lint and security rules
+        run: ruff check .
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.14.1"
+
+      - name: Run provider mock tests
+        working-directory: provider-mock
+        run: npm test
+
+  checkov-scan:
+    name: Checkov Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Checkov
+        run: python -m pip install "checkov==3.4.14"
+
+      - name: Scan source, workflow, Terraform and Kubernetes
+        run: >-
+          checkov --directory .
+          --framework terraform kubernetes dockerfile github_actions secrets
+          --compact --quiet
+
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        working-directory: infra-cloud
+        run: terraform fmt -check -recursive
+
+      - name: Initialize Terraform without backend
+        working-directory: infra-cloud
+        run: terraform init -backend=false -input=false
+
+      - name: Validate Terraform
+        working-directory: infra-cloud
+        run: terraform validate -no-color
+
+  terraform-plan:
+    name: Terraform Plan
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [unit-tests, checkov-scan, terraform-validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'fintech-transactions/terraform.tfstate' }}
+      TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
+      TF_VAR_api_image: ${{ vars.API_IMAGE }}
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_database_url: ${{ secrets.DATABASE_URL }}
+      TF_VAR_eks_cluster_name: ${{ vars.EKS_CLUSTER_NAME }}
+      TF_VAR_environment: production
+      TF_VAR_ingress_class_name: ${{ vars.INGRESS_CLASS_NAME || 'nginx' }}
+      TF_VAR_ingress_host: ${{ vars.INGRESS_HOST }}
+      TF_VAR_ingress_namespace: ${{ vars.INGRESS_NAMESPACE || 'ingress-nginx' }}
+      TF_VAR_namespace: ${{ vars.K8S_NAMESPACE || 'fintech-transactions' }}
+      TF_VAR_provider_base_url: ${{ secrets.PROVIDER_BASE_URL }}
+      TF_VAR_redis_url: ${{ secrets.REDIS_URL }}
+      TF_VAR_secret_token: ${{ secrets.SECRET_TOKEN }}
+      TF_VAR_tls_secret_name: ${{ vars.TLS_SECRET_NAME }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: gha-terraform-plan
+          mask-aws-account-id: true
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Initialize encrypted S3 backend
+        working-directory: infra-cloud
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="kms_key_id=$TF_STATE_KMS_KEY_ARN"
+
+      - name: Generate Terraform plan
+        working-directory: infra-cloud
+        run: terraform plan -input=false -lock-timeout=5m -out=tfplan
+
+  terraform-apply:
+    name: Terraform Apply
+    if: github.event_name == 'workflow_dispatch'
+    needs: [terraform-plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'fintech-transactions/terraform.tfstate' }}
+      TF_STATE_KMS_KEY_ARN: ${{ vars.TF_STATE_KMS_KEY_ARN }}
+      TF_VAR_api_image: ${{ vars.API_IMAGE }}
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_database_url: ${{ secrets.DATABASE_URL }}
+      TF_VAR_eks_cluster_name: ${{ vars.EKS_CLUSTER_NAME }}
+      TF_VAR_environment: production
+      TF_VAR_ingress_class_name: ${{ vars.INGRESS_CLASS_NAME || 'nginx' }}
+      TF_VAR_ingress_host: ${{ vars.INGRESS_HOST }}
+      TF_VAR_ingress_namespace: ${{ vars.INGRESS_NAMESPACE || 'ingress-nginx' }}
+      TF_VAR_namespace: ${{ vars.K8S_NAMESPACE || 'fintech-transactions' }}
+      TF_VAR_provider_base_url: ${{ secrets.PROVIDER_BASE_URL }}
+      TF_VAR_redis_url: ${{ secrets.REDIS_URL }}
+      TF_VAR_secret_token: ${{ secrets.SECRET_TOKEN }}
+      TF_VAR_tls_secret_name: ${{ vars.TLS_SECRET_NAME }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: gha-terraform-apply
+          mask-aws-account-id: true
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Initialize encrypted S3 backend
+        working-directory: infra-cloud
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="kms_key_id=$TF_STATE_KMS_KEY_ARN"
+
+      - name: Recreate reviewed plan
+        working-directory: infra-cloud
+        run: terraform plan -input=false -lock-timeout=5m -out=tfplan
+
+      - name: Apply Terraform plan
+        working-directory: infra-cloud
+        run: terraform apply -input=false -auto-approve tfplan

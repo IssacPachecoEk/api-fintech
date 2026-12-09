@@ -1,0 +1,151 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: transactions-api
+  namespace: ${namespace}
+  labels:
+    app.kubernetes.io/name: transactions-api
+    app.kubernetes.io/part-of: fintech-transactions
+spec:
+  replicas: ${replicas}
+  minReadySeconds: 10
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: transactions-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: transactions-api
+        app.kubernetes.io/part-of: fintech-transactions
+    spec:
+      serviceAccountName: transactions-api
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: transactions-api
+      containers:
+        - name: api
+          image: ghcr.io/example/fintech-transacciones@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-ec"]
+          args:
+            - >-
+              export SECRET_TOKEN="$(cat /var/run/secrets/transactions/SECRET_TOKEN)";
+              export DATABASE_URL="$(cat /var/run/secrets/transactions/DATABASE_URL)";
+              export REDIS_URL="$(cat /var/run/secrets/transactions/REDIS_URL)";
+              export PROVIDER_BASE_URL="$(cat /var/run/secrets/transactions/PROVIDER_BASE_URL)";
+              export CACHE_TTL_SECONDS="$(cat /var/run/secrets/transactions/CACHE_TTL_SECONDS)";
+              export PROVIDER_TIMEOUT_SECONDS="$(cat /var/run/secrets/transactions/PROVIDER_TIMEOUT_SECONDS)";
+              export MAX_REQUEST_BODY_BYTES="$(cat /var/run/secrets/transactions/MAX_REQUEST_BODY_BYTES)";
+              export ALLOWED_HOSTS="$(cat /var/run/secrets/transactions/ALLOWED_HOSTS)";
+              python -c "import os,subprocess,psycopg;
+              url=os.environ['DATABASE_URL'].replace('postgresql+psycopg://','postgresql://',1);
+              connection=psycopg.connect(url);
+              connection.execute('SELECT pg_advisory_lock(742091337)');
+              subprocess.run(['alembic','upgrade','head'],check=True);
+              connection.execute('SELECT pg_advisory_unlock(742091337)');
+              connection.close()";
+              exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+              --workers ${worker_count} --no-server-header --timeout-keep-alive 5
+              --limit-concurrency 200
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+              ephemeral-storage: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - >-
+                  import urllib.request;
+                  token=open('/var/run/secrets/transactions/SECRET_TOKEN',encoding='utf-8').read().strip();
+                  request=urllib.request.Request('http://127.0.0.1:8000/health',headers={'Authorization':'Bearer '+token});
+                  urllib.request.urlopen(request,timeout=2)
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - >-
+                  import urllib.request;
+                  token=open('/var/run/secrets/transactions/SECRET_TOKEN',encoding='utf-8').read().strip();
+                  request=urllib.request.Request('http://127.0.0.1:8000/health',headers={'Authorization':'Bearer '+token});
+                  urllib.request.urlopen(request,timeout=2)
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - >-
+                  import urllib.request;
+                  token=open('/var/run/secrets/transactions/SECRET_TOKEN',encoding='utf-8').read().strip();
+                  request=urllib.request.Request('http://127.0.0.1:8000/health',headers={'Authorization':'Bearer '+token});
+                  urllib.request.urlopen(request,timeout=2)
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
+          volumeMounts:
+            - name: runtime-secrets
+              mountPath: /var/run/secrets/transactions
+              readOnly: true
+            - name: temporary-files
+              mountPath: /tmp
+      volumes:
+        - name: runtime-secrets
+          secret:
+            secretName: transactions-api-secrets
+            defaultMode: 0440
+        - name: temporary-files
+          emptyDir:
+            sizeLimit: 64Mi

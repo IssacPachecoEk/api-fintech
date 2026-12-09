@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: transactions-api
+  namespace: ${namespace}
+  labels:
+    app.kubernetes.io/name: transactions-api
+  annotations:
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "16k"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "10"
+spec:
+  ingressClassName: ${ingress_class}
+  tls:
+    - hosts:
+        - ${ingress_host}
+      secretName: ${tls_secret_name}
+  rules:
+    - host: ${ingress_host}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: transactions-api
+                port:
+                  name: http
